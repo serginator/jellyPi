@@ -111,7 +111,9 @@ HEALTH = {
     "portainer": {"url": "http://localhost:9000/api/system/status", "timeout": 180},
     "homepage": {"url": "http://localhost:3000/", "timeout": 180},
     "uptime-kuma": {"url": "http://localhost:3001/", "timeout": 180},
-    "romm": {"url": "http://localhost:8085/api/heartbeat", "timeout": 300},
+    # 5.5.0 runs several long DB migrations on first start; a rollback in the
+    # middle of them is worse than waiting (5.4.0 -> 5.4.1 took 111 s).
+    "romm": {"url": "http://localhost:8085/api/heartbeat", "timeout": 1800},
     # qBittorrent's port is published through gluetun, so probe from inside.
     "qbittorrent": {"exec": ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "localhost:8080"],
                     "expect": "200", "timeout": 240},
@@ -1001,6 +1003,10 @@ def main():
         raise
     except Exception as e:
         log.exception("unexpected error in %s", args.cmd)
+        if isinstance(e, subprocess.CalledProcessError):
+            # str(e) only says "exit status 1"; the real cause is in the captured output
+            log.error("stderr of %s:\n%s", e.cmd, (e.stderr or "").strip()[-2000:])
+            log.error("stdout of %s:\n%s", e.cmd, (e.stdout or "").strip()[-2000:])
         if args.cmd in ("poll", "rebuilds"):
             notify_error(args.cmd, e)
         sys.exit(1)
