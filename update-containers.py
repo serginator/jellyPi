@@ -449,15 +449,24 @@ def tg(method, **params):
     req = urllib.request.Request(
         f"https://api.telegram.org/bot{token}/{method}",
         data=json.dumps(params).encode(), headers={"Content-Type": "application/json"})
-    try:
-        # getUpdates may long-poll for params["timeout"] seconds; the HTTP timeout must outlast it
-        with urllib.request.urlopen(req, timeout=40 + params.get("timeout", 0)) as r:
-            return json.load(r)["result"]
-    except urllib.error.HTTPError as e:
-        # Never log the URL: it contains the bot token.
-        raise RuntimeError(f"telegram {method}: HTTP {e.code} {e.read()[:200]!r}") from None
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"telegram {method}: {e.reason}") from None
+    # The Pi's link to api.telegram.org resets now and then ("Connection reset by peer", read
+    # timeouts). One blip must not abort a whole poll, so network errors get a retry or two.
+    # (A retried sendMessage can in theory arrive twice; that beats losing the message.)
+    attempts = 2 if params.get("timeout") else 3
+    for n in range(1, attempts + 1):
+        try:
+            # getUpdates may long-poll for params["timeout"] seconds; the HTTP timeout must outlast it
+            with urllib.request.urlopen(req, timeout=40 + params.get("timeout", 0)) as r:
+                return json.load(r)["result"]
+        except urllib.error.HTTPError as e:
+            # Never log the URL: it contains the bot token.
+            raise RuntimeError(f"telegram {method}: HTTP {e.code} {e.read()[:200]!r}") from None
+        except OSError as e:   # URLError, ConnectionResetError, TimeoutError…
+            reason = getattr(e, "reason", e)
+            if n == attempts:
+                raise RuntimeError(f"telegram {method}: {reason}") from None
+            log.warning("telegram %s failed (%s), retry %d/%d", method, reason, n, attempts - 1)
+            time.sleep(2 * n)
 
 
 def chat_id():
