@@ -3,9 +3,10 @@
 
 Driven by cron (installed by update-setup.sh):
 
-  poll      every 5 min. Turns Diun "new version" events into Telegram approval
+  poll      every minute. Turns Diun "new version" events into Telegram approval
             messages (changelog excerpt + risk flags) and applies the ones
-            approved with the inline button.
+            approved with the inline button. While a message waits for an
+            answer it long-polls Telegram for ~55 s, so presses are handled at once.
   rebuilds  Sunday 09:00. Pulls the pinned linuxserver tags and applies
             same-version rebuilds (base-image / security patches) unattended.
 
@@ -131,6 +132,8 @@ PRERELEASE_RE = re.compile(r"unstable|nightly|alpha|beta|preview|develop|\brc\d*
 # per day; a burst means it is seeding a repo (first scan with a non-empty Diun
 # DB, or a new entry in diun/images.yml), not that 300 versions were released.
 FLOOD_LIMIT = 15
+LISTEN_SECONDS = 55      # how long one cron run (every minute) listens for button presses
+LONG_POLL_MAX = 50       # Telegram long-poll per request (its own limit is higher)
 ERROR_MSG_EVERY = timedelta(hours=6)   # don't spam Telegram if a cron job keeps failing
 
 log = logging.getLogger("update-containers")
@@ -249,7 +252,7 @@ def save_state(st):
 
 @contextlib.contextmanager
 def lock(wait_seconds=0):
-    """Only one update run at a time (poll every 5 min vs. a long apply)."""
+    """Only one update run at a time (poll every minute vs. a long apply)."""
     f = open(state_dir() / "lock", "w")
     deadline = time.time() + wait_seconds
     while True:
@@ -447,7 +450,8 @@ def tg(method, **params):
         f"https://api.telegram.org/bot{token}/{method}",
         data=json.dumps(params).encode(), headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=40) as r:
+        # getUpdates may long-poll for params["timeout"] seconds; the HTTP timeout must outlast it
+        with urllib.request.urlopen(req, timeout=40 + params.get("timeout", 0)) as r:
             return json.load(r)["result"]
     except urllib.error.HTTPError as e:
         # Never log the URL: it contains the bot token.
@@ -472,7 +476,7 @@ def send(text, buttons=None):
 
 
 def answer(callback_id, text):
-    # Telegram rejects the answer once the press is a few seconds old (cron polls every 5 min),
+    # Telegram rejects the answer once the press is a few seconds old (still possible after an apply),
     # and that must not abort the poll before the press is saved.
     with contextlib.suppress(Exception):
         tg("answerCallbackQuery", callback_query_id=callback_id, text=text)
@@ -822,41 +826,55 @@ def cmd_poll(args):
         st = load_state()
         ingest_queue(st)
         approved = [p for p in st["pending"].values() if p["status"] == "approved"]   # resume after a crash
-        if not approved and not any(p["status"] == "pending" for p in st["pending"].values()):
-            return         # nobody to hear from: no Telegram call on most runs
-        for u in tg("getUpdates", offset=st["offset"], timeout=0, allowed_updates=["callback_query"]):
-            st["offset"] = u["update_id"] + 1
-            cq = u.get("callback_query")
-            if not cq:
-                continue
-            msg = cq.get("message") or {}
-            if (msg.get("chat") or {}).get("id") != chat_id():
-                log.warning("callback from unauthorized chat ignored")
-                answer(cq["id"], "No autorizado")
-                continue
-            action, _, pid = (cq.get("data") or "").partition(":")
-            item = st["pending"].get(pid)
-            if not item or item["status"] != "pending" or action not in ("ok", "skip"):
-                answer(cq["id"], "Caducado o ya procesado")
-                clear_buttons(msg.get("message_id"))
-                continue
-            if action == "skip":
-                delete_message(item["message_id"])
-                item["status"] = "skipped"
-                answer(cq["id"], "Omitida")
-            else:
-                clear_buttons(item["message_id"])
-                item["status"] = "approved"
-                approved.append(item)
-                answer(cq["id"], "Aprobada: actualizando…")
-        for p in list(approved):   # an apply that keeps crashing must not loop every 5 min
-            p["attempts"] = p.get("attempts", 0) + 1
-            if p["attempts"] > 2:
-                p["status"] = "failed"
-                approved.remove(p)
-                send(f"❌ Dejo de reintentar {p['service']} → {p['tag']} tras varios errores. "
-                     f"Revisa {state_dir()}/update.log.")
-        save_state(st)
+        deadline = time.time() + LISTEN_SECONDS
+        # Cron starts this every minute. While something waits for an answer it long-polls Telegram
+        # until the deadline, so a press is handled (and answered) within a second or two instead of
+        # at the next cron tick.
+        while True:
+            if not approved and not any(p["status"] == "pending" for p in st["pending"].values()):
+                return         # nobody to hear from: no Telegram call on most runs
+            wait = 0 if approved else max(1, min(LONG_POLL_MAX, int(deadline - time.time())))
+            t0 = time.time()
+            updates = tg("getUpdates", offset=st["offset"], timeout=wait, allowed_updates=["callback_query"])
+            if not updates and wait and time.time() - t0 < 1:
+                time.sleep(1)      # an early empty answer must not turn into a busy loop
+            for u in updates:
+                st["offset"] = u["update_id"] + 1
+                cq = u.get("callback_query")
+                if not cq:
+                    continue
+                msg = cq.get("message") or {}
+                action, _, pid = (cq.get("data") or "").partition(":")
+                item = st["pending"].get(pid)
+                log.info("callback %s from message %s: %s -> %s", u["update_id"], msg.get("message_id"),
+                         cq.get("data"), item["status"] if item else "unknown item")
+                if (msg.get("chat") or {}).get("id") != chat_id():
+                    log.warning("callback from unauthorized chat ignored")
+                    answer(cq["id"], "No autorizado")
+                    continue
+                if not item or item["status"] != "pending" or action not in ("ok", "skip"):
+                    answer(cq["id"], "Caducado o ya procesado")
+                    clear_buttons(msg.get("message_id"))
+                    continue
+                if action == "skip":
+                    delete_message(item["message_id"])
+                    item["status"] = "skipped"
+                    answer(cq["id"], "Omitida")
+                else:
+                    clear_buttons(item["message_id"])
+                    item["status"] = "approved"
+                    approved.append(item)
+                    answer(cq["id"], "Aprobada: actualizando…")
+            for p in list(approved):   # an apply that keeps crashing must not loop every minute
+                p["attempts"] = p.get("attempts", 0) + 1   # the loop exits as soon as approved is non-empty
+                if p["attempts"] > 2:
+                    p["status"] = "failed"
+                    approved.remove(p)
+                    send(f"❌ Dejo de reintentar {p['service']} → {p['tag']} tras varios errores. "
+                         f"Revisa {state_dir()}/update.log.")
+            save_state(st)
+            if approved or time.time() >= deadline:
+                break
         if not approved:
             return
         busy = send("⏳ Actualizando: " + ", ".join(f"{p['service']} → {p['tag']}" for p in approved)
